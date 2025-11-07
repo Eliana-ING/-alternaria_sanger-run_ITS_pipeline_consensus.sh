@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ===== Config =====
+WD="${1:-$HOME/alternaria_sanger}"
+IN="$WD/data/ab1"
+OUT="$WD/results"
+TMP="$WD/tmp"
+
+# Primer standard ITS (fungi)
+PRIMER_FWD="${PRIMER_FWD:-TCCGTAGGTGAACCTGCGG}"   # ITS1
+PRIMER_REV="${PRIMER_REV:-TCCTCCGCTTATTGATATGC}"  # ITS4
+
+MINLEN="${MINLEN:-200}"
+QTRIM="${QTRIM:-20}"
+
+mkdir -p "$OUT" "$TMP"
+
+echo "==> [1/7] AB1 -> FASTQ (qualità)"
+rm -f "$TMP"/*.fastq || true
+shopt -s nullglob
+for ab1 in "$IN"/*.ab1 "$IN"/*.AB1; do
+  base=$(basename "$ab1")
+  stem="${base%.*}"
+  seqret -auto -sformat abi -osformat fastq-sanger -sequence "$ab1" -outseq "$TMP/$stem.fastq"
+done
+
+echo "==> [2/7] Trimming qualità + rimozione primer (cutadapt)"
+rm -f "$TMP"/*.qtrim.fastq || true
+for fq in "$TMP"/*.fastq; do
+  stem=$(basename "$fq" .fastq)
+  cutadapt -j 0 -q "$QTRIM" -m "$MINLEN" \
+    -g "^$PRIMER_FWD" -a "$PRIMER_REV" \
+    -o "$TMP/$stem.qtrim.fastq" "$fq" > "$OUT/$stem.cutadapt.txt"
+done
+
+echo "==> [3/7] FASTQ -> FASTA + normalizza header"
+rm -f "$TMP"/*.fa "$TMP"/*.norm.fa || true
+for fq in "$TMP"/*.qtrim.fastq; do
+  stem=$(basename "$fq" .qtrim.fastq)
+  seqtk seq -a "$fq" > "$TMP/$stem.fa"
+  awk '/^>/{gsub(/[ \t]/,"_")}1' "$TMP/$stem.fa" > "$TMP/$stem.norm.fa"
+done
+
+echo "==> [4/7] Riconoscimento coppie F/R e consensus per campione (CAP3)"
+# Regole di pairing: rimuove suffissi tipici per ottenere il "sample id"
+pair_map="$TMP/pairs.tsv"
+> "$pair_map"
+
+# funzione: normalizza a sample-id (toglie _F/_R/-F/-R/_1/_2/.F/.R finali)
+normalize_id() {
+  local name="$1"
+  name="${name%.*}"                         # senza estensione
+  name="${name%_F}"; name="${name%_R}"
+  name="${name%-F}"; name="${name%-R}"
+  name="${name%_1}"; name="${name%_2}"
+  name="${name%.F}"; name="${name%.R}"
+  echo "$name"
+}
+
+declare -A sample_to_reads
+for fa in "$TMP"/*.norm.fa; do
+  b=$(basename "$fa" .norm.fa)
+  sid=$(normalize_id "$b")
+  sample_to_reads["$sid"]+="$fa "
+done
+
+CONS_DIR="$OUT/consensus"
+mkdir -p "$CONS_DIR"
+> "$CONS_DIR/all_consensus.fa"
+
+for sid in "${!sample_to_reads[@]}"; do
+  readlist=${sample_to_reads["$sid"]}
+  # Crea multifasta per il campione
+  pairfa="$TMP/${sid}.pair.fa"
+  > "$pairfa"
+  n=0
+  for f in $readlist; do
+    # rinomina header a >sid_readN per pulizia
+    seqkit replace -p '^(.*)$' -r "${sid}_read$(printf %02d $((++n)))" "$f" >> "$pairfa"
+  done
+
+  if [[ $n -eq 1 ]]; then
+    # Nessuna coppia: usa la singola sequenza così com'è
+    cp "$pairfa" "$TMP/${sid}.single.fa"
+    # Assicura 1 sequenza con header pulito
+    awk -v id="$sid" '/^>/{print ">"id; next}1' "$pairfa" > "$CONS_DIR/${sid}.cons.fa"
+  else
+    # Assemblaggio consensus con CAP3
+    cap3 "$pairfa" > "$TMP/${sid}.cap3.log" 2>&1 || true
+    if [[ -s "${pairfa}.cap.contigs" ]]; then
+      # Prendi il primo contig come consensus del campione
+      # Rinomina header a >sid
+      awk -v id="$sid" '/^>/{print ">"id; next}1' "${pairfa}.cap.contigs" > "$CONS_DIR/${sid}.cons.fa"
+    else
+      # CAP3 non ha fatto contig: fallback = MAFFT + consenso semplice (prima sequenza)
+      # (per semplicità usiamo la prima sequenza)
+      echo "[WARN] CAP3 non ha generato contig per $sid; uso la prima lettura come consenso." >&2
+      awk 'NR==1,/^>/{print; if(/^>/) exit}1' "$pairfa" | awk -v id="$sid" '/^>/{print ">"id; next}1' > "$CONS_DIR/${sid}.cons.fa"
+    fi
+  fi
+
+  cat "$CONS_DIR/${sid}.cons.fa" >> "$CONS_DIR/all_consensus.fa"
+done
+
+echo "==> [5/7] Dedup (identici) e ITSx"
+seqkit rmdup -s "$CONS_DIR/all_consensus.fa" > "$OUT/all_consensus_dedup.fa"
+
+ITSX_OUT="$OUT/itsx"
+mkdir -p "$ITSX_OUT"
+ITSx -i "$OUT/all_consensus_dedup.fa" -o "$ITSX_OUT/alternaria_ITS" --preserve T --save_regions ITS1,5.8S,ITS2
+
+# Scegli file migliore prodotto da ITSx
+if [[ -f "$ITSX_OUT/alternaria_ITS.ITS_Complete.fasta" ]]; then
+  cp "$ITSX_OUT/alternaria_ITS.ITS_Complete.fasta" "$OUT/ITS_sequences.fa"
+elif [[ -f "$ITSX_OUT/alternaria_ITS.ITSoneline.fasta" ]]; then
+  cp "$ITSX_OUT/alternaria_ITS.ITSoneline.fasta" "$OUT/ITS_sequences.fa"
+else
+  echo "[WARN] ITSx non ha generato un ITS completo; uso le consensus dedup." >&2
+  cp "$OUT/all_consensus_dedup.fa" "$OUT/ITS_sequences.fa"
+fi
+
+echo "==> [6/7] Allineamento + trimming"
+mafft --auto --reorder "$OUT/ITS_sequences.fa" > "$OUT/ITS_aln.fasta"
+trimal -automated1 -in "$OUT/ITS_aln.fasta" -out "$OUT/ITS_aln.trim.fasta"
+
+echo "==> [7/7] Filogenesi (IQ-TREE)"
+iqtree2 -s "$OUT/ITS_aln.trim.fasta" -m MFP -B 1000 -alrt 1000 -T AUTO
+
+echo "✔ Fatto!"
+echo "File chiave:"
+echo " - Consensus per campione: $CONS_DIR/*.cons.fa"
+echo " - Tutte le consensus: $CONS_DIR/all_consensus.fa"
+echo " - ITS (post ITSx o fallback): $OUT/ITS_sequences.fa"
+echo " - Alignment: $OUT/ITS_aln.fasta"
+echo " - Alignment (trim): $OUT/ITS_aln.trim.fasta"
+echo " - Albero: $OUT/ITS_aln.trim.fasta.treefile"
